@@ -1,3 +1,4 @@
+import { submissionFields } from '../submission'
 import { useState, useEffect, useRef, useMemo } from 'react'
 import type { AuthState } from '../App'
 
@@ -286,7 +287,9 @@ export default function SubmissionKitPage({ auth, setStatus }: Props) {
     if (!canSubmit || submitting) return
     setSubmitting(true)
     try {
+      const plan = submissionFields(chunkSize, scoutOn, scoutFrames, outputFolder)
       if (provider === 'gcp') {
+        if (uploadPaths.length > 1) throw Error('This cloud uploader sends one file. Pack dependencies in the scene or use the asset uploader.')
         // Register upload-progress listener before the call (fires via IPC push)
         window.rfApi.gcp.onUploadProgress((pct) => {
           setStatus(`Uploading .blend file… ${pct}%`)
@@ -295,7 +298,7 @@ export default function SubmissionKitPage({ auth, setStatus }: Props) {
         setStatus('Uploading .blend file…')
         const job = await window.rfApi.gcp.submit({
           token:         auth.token,
-          blendFilePath: uploadPaths[0],
+          blendFilePath: uploadPaths[0], ...plan,
           title:         jobTitle.trim(),
           frames,
           software:      softwareLabel || 'blender',
@@ -331,7 +334,7 @@ export default function SubmissionKitPage({ auth, setStatus }: Props) {
             provider,
             title: jobTitle.trim(), software: softwareLabel, cores: 4,
             gpuCount: gpuEnabled ? 1 : 0, projectId,
-            frames, chunkSize, tiles: tilesOn ? tilesVal : null,
+            ...plan, frames, chunkSize, tiles: tilesOn ? tilesVal : null,
             scoutFrames: scoutOn ? scoutFrames : null,
             outputPath: outputFolder, taskTemplate,
           },

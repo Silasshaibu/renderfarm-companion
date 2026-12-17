@@ -34,7 +34,7 @@ interface Window {
     gcp: {
       submit: (params: {
         token: string; blendFilePath: string; title: string; frames: string
-        software: string; outputFolder: string; machineType: string; preemptible: boolean
+        software: string; outputFolder: string; machineType: string; preemptible: boolean; chunk_size: number; use_scout_frames: boolean; scout_frames: string
         projectId: string
       }) => Promise<{ jobNumber: string; id: string }>
       onUploadProgress: (cb: (pct: number) => void) => void
@@ -49,7 +49,7 @@ interface Window {
       exportPython: (jsonContent: string, pyContent: string, baseName: string) => Promise<{ pyPath: string; jsonPath: string; folder: string } | null>
     }
     frames: {
-      download: (outputs: string[], jobNumber: string, outputPath?: string) => Promise<{ success: boolean; count?: number; failedNums?: number[]; folder?: string; error?: string }>
+      download: (outputs: string[], jobNumber: string, outputPath?: string, token?: string) => Promise<{ success: boolean; count?: number; failedNums?: number[]; folder?: string; error?: string }>
       countExisting: (folder: string, frames: string) => Promise<{ existing: number }>
       onProgress: (cb: (data: { jobNumber: string; count: number; failedNums: number[]; total: number }) => void) => void
     }

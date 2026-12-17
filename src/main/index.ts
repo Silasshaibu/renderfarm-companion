@@ -363,7 +363,7 @@ app.whenReady().then(() => {
   // ── GCP submit: upload .blend to GCS, then create job ────────────────────────
   ipcMain.handle('gcp:submit', async (_e, params: {
     token: string; blendFilePath: string; title: string; frames: string
-    software: string; outputFolder: string; machineType: string; preemptible: boolean
+    software: string; outputFolder: string; machineType: string; preemptible: boolean; chunk_size: number; use_scout_frames: boolean; scout_frames: string
     projectId: string
   }) => {
     const fs   = await import('fs')
@@ -427,6 +427,9 @@ app.whenReady().then(() => {
         output_folder:  outputFolder,
         provider:       'gcp',
         gcs_scene_path: uploadResp.gcsPath,
+        chunk_size: params.chunk_size,
+        scout_frames: params.scout_frames,
+        use_scout_frames: params.use_scout_frames,
         machine_type:   machineType,
         preemptible,
         project_id:     projectId,
@@ -533,7 +536,7 @@ app.whenReady().then(() => {
   // ── Frame download IPC ───────────────────────────────────────────────────────
   ipcMain.handle('frames:download', async (_e, { outputs, jobNumber, outputPath, token }: { outputs: string[]; jobNumber: string; outputPath?: string; token?: string }) => {
     const { dialog } = await import('electron')
-    const https      = await import('https')
+    const { downloadVerified } = await import('./delivery')
     const fs         = await import('fs')
     const path       = await import('path')
 
@@ -556,22 +559,6 @@ app.whenReady().then(() => {
     const folder = baseFolder
     fs.mkdirSync(folder, { recursive: true })
 
-    // Scan the folder once and build a set of already-present frame numbers.
-    // This is more robust than existsSync(dest) because it handles extension
-    // differences (e.g. .PNG vs .png) and zero-padding variations, so we
-    // never overwrite a file that's already on disk.
-    let existingFrameNums: Set<number>
-    try {
-      existingFrameNums = new Set(
-        fs.readdirSync(folder).flatMap(f => {
-          const m = path.basename(f, path.extname(f)).match(/(\d+)$/)
-          return m ? [parseInt(m[1], 10)] : []
-        })
-      )
-    } catch {
-      existingFrameNums = new Set()
-    }
-
     let count         = 0
     const failedNums:    number[] = []
     const successNums:   number[] = []   // frame numbers now on disk (skipped + newly downloaded)
@@ -592,24 +579,8 @@ app.whenReady().then(() => {
       const filename = String(frameNum).padStart(4, '0') + ext
       const dest     = path.join(folder, filename)
 
-      // Skip frames that are already on disk (checked by frame number, not exact path)
-      if (existingFrameNums.has(frameNum)) {
-        count++
-        successNums.push(frameNum)
-        getMainWindow()?.webContents.send('frames:progress', {
-          jobNumber, count, failedNums, total: outputs.length,
-        })
-        continue
-      }
-
       try {
-        await new Promise<void>((resolve, reject) => {
-          const file = fs.createWriteStream(dest)
-          https.get(url, (res) => {
-            res.pipe(file)
-            file.on('finish', () => { file.close(); resolve() })
-          }).on('error', (err) => { fs.unlink(dest, () => {}); reject(err) })
-        })
+        await downloadVerified(url, dest)
         count++
         successNums.push(frameNum)
       } catch {

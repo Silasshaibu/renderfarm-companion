@@ -37,7 +37,7 @@ const api = {
   gcp: {
     submit: (params: {
       token: string; blendFilePath: string; title: string; frames: string
-      software: string; outputFolder: string; machineType: string; preemptible: boolean
+      software: string; outputFolder: string; machineType: string; preemptible: boolean; chunk_size: number; use_scout_frames: boolean; scout_frames: string
       projectId: string
     }) => ipcRenderer.invoke('gcp:submit', params) as Promise<{ jobNumber: string; id: string }>,
     onUploadProgress: (cb: (pct: number) => void) =>
