@@ -1,7 +1,7 @@
 bl_info = {
     "name":        "Renderfarm Render Submitter",
     "author":      "Renderfarm",
-    "version":     (2, 1, 3),
+    "version":     (2, 2, 0),
     "blender":     (3, 0, 0),
     "location":    "Properties > Render > Renderfarm Render Submitter",
     "description": "Submit render jobs to Renderfarm directly from Blender",
@@ -9,6 +9,7 @@ bl_info = {
 }
 
 import bpy
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import urllib.request
 import urllib.error
@@ -237,6 +238,7 @@ BLENDER_VERSIONS = [
     ("blender-3-5",     "Blender 3.5",     ""),
     ("blender-3-4",     "Blender 3.4",     ""),
     ("blender-3-3-lts", "Blender 3.3 LTS", ""),
+    ("blender-5-2", "Blender 5.2 LTS", ""),
 ]
 
 # Fallback machine type list — used if the API is unreachable.
@@ -698,19 +700,20 @@ def _expand_numbered_sequence(abs_first):
 
 def _scan_deps():
     """
-    Scan bpy.data for ALL external file dependencies the scene needs on the farm.
+    Inspect Blender datablocks and supported simulation caches on the main thread.
     Returns a list of dep dicts:
       { type, name, abs_path, rel_path, exists, size, referenced_by, sha256 }
-    Missing files are included with exists=False (filtered out before upload,
-    surfaced as warnings). The .blend file itself is included as type="blend".
+    Missing references block submission. The main .blend has type="blend".
     """
     deps = []
     seen = set()   # abs_path dedup
 
+    library = None
+
     def _add(dep_type, name, filepath, referenced_by="", *, abs_override=None):
         if not filepath and not abs_override:
             return
-        abs_path = abs_override or bpy.path.abspath(filepath)
+        abs_path = abs_override or bpy.path.abspath(filepath, library=library)
         abs_path = os.path.normpath(abs_path)
         if abs_path in seen:
             return
@@ -729,12 +732,13 @@ def _scan_deps():
         })
 
     def _add_sequence(dep_type, name, filepath, referenced_by=""):
-        first = os.path.normpath(bpy.path.abspath(filepath))
+        first = os.path.normpath(bpy.path.abspath(filepath, library=library))
         for f in _expand_numbered_sequence(first):
             _add(dep_type, os.path.basename(f), filepath, referenced_by, abs_override=f)
 
     # ── Images (textures, HDRIs, sequences, UDIM tiles) ──────────────────────
     for img in bpy.data.images:
+        library = img.library
         if img.packed_file:
             continue                       # packed inside the .blend
         if img.source in ('GENERATED', 'VIEWER'):
@@ -744,7 +748,7 @@ def _scan_deps():
         if img.source == 'SEQUENCE':
             _add_sequence("image", img.name, img.filepath, f'Image "{img.name}"')
         elif img.source == 'TILED':        # UDIM
-            base = bpy.path.abspath(img.filepath)
+            base = bpy.path.abspath(img.filepath, library=library)
             added_tile = False
             for tile in getattr(img, "tiles", []):
                 tile_path = base.replace('<UDIM>', str(tile.number)).replace('1001', str(tile.number))
@@ -758,17 +762,20 @@ def _scan_deps():
 
     # ── Linked libraries (.blend) ────────────────────────────────────────────
     for lib in bpy.data.libraries:
+        library = getattr(lib, "parent", None)
         if lib.filepath:
             _add("library", lib.name, lib.filepath, "Linked library")
 
     # ── Fonts ────────────────────────────────────────────────────────────────
     for font in bpy.data.fonts:
-        if font.filepath in ("", "<builtin>"):
+        library = font.library
+        if font.filepath in ("", "<builtin>") or getattr(font, "packed_file", None):
             continue
         _add("font", font.name, font.filepath, f'Font "{font.name}"')
 
     # ── Sounds ───────────────────────────────────────────────────────────────
     for snd in bpy.data.sounds:
+        library = snd.library
         if getattr(snd, "packed_file", None):
             continue
         if snd.filepath:
@@ -776,11 +783,13 @@ def _scan_deps():
 
     # ── Cache files (Alembic / USD CacheFile datablocks) ─────────────────────
     for cf in bpy.data.cache_files:
+        library = cf.library
         if cf.filepath:
             _add("cache", cf.name, cf.filepath, "Cache file")
 
     # ── OpenVDB volumes (single + sequences) ─────────────────────────────────
     for vol in getattr(bpy.data, "volumes", []):
+        library = vol.library
         if not vol.filepath:
             continue
         if getattr(vol, "is_sequence", False):
@@ -790,6 +799,7 @@ def _scan_deps():
 
     # ── Movie clips ──────────────────────────────────────────────────────────
     for clip in bpy.data.movieclips:
+        library = clip.library
         if not clip.filepath:
             continue
         if clip.source == 'SEQUENCE':
@@ -799,11 +809,13 @@ def _scan_deps():
 
     # ── External text/script datablocks ──────────────────────────────────────
     for txt in bpy.data.texts:
+        library = txt.library
         if getattr(txt, "filepath", ""):
             _add("script", txt.name, txt.filepath, f'Text "{txt.name}"')
 
     # ── Modifier mesh caches (.mdd/.pc2) — not datablocks ────────────────────
     for obj in bpy.data.objects:
+        library = obj.library
         for mod in getattr(obj, "modifiers", []):
             if mod.type == 'MESH_CACHE' and getattr(mod, "filepath", ""):
                 _add("mesh_cache", f"{obj.name} cache", mod.filepath,
@@ -811,10 +823,11 @@ def _scan_deps():
 
     # ── VSE strips (sound/movie/image) ───────────────────────────────────────
     for scn in bpy.data.scenes:
+        library = scn.library
         se = getattr(scn, "sequence_editor", None)
         if not se:
             continue
-        for strip in se.sequences_all:
+        for strip in getattr(se, "strips_all", getattr(se, "sequences_all", [])):
             stype = getattr(strip, "type", "")
             if stype == 'SOUND' and getattr(strip, "filepath", ""):
                 _add("sound", strip.name, strip.filepath, f'VSE strip "{strip.name}"')
@@ -822,9 +835,82 @@ def _scan_deps():
                 _add("movie", strip.name, strip.filepath, f'VSE strip "{strip.name}"')
             elif stype == 'IMAGE' and getattr(strip, "directory", ""):
                 for elem in getattr(strip, "elements", []):
-                    p = os.path.join(bpy.path.abspath(strip.directory), elem.filename)
+                    p = os.path.join(bpy.path.abspath(strip.directory, library=library), elem.filename)
                     _add("image", elem.filename, None, f'VSE strip "{strip.name}"',
                          abs_override=os.path.normpath(p))
+
+    # Cache paths are relative to the .blend that owns the simulation.
+    def _cache_dir(folder, owner, extensions):
+        if not folder or not os.path.isdir(folder):
+            return
+        for base, dirs, files in os.walk(folder):
+            dirs[:] = sorted(d for d in dirs if not d.startswith('.') and
+                             not os.path.islink(os.path.join(base, d)))
+            for filename in sorted(files):
+                path = os.path.join(base, filename)
+                if filename.lower().endswith(extensions) and not os.path.islink(path):
+                    _add("simulation", filename, path, owner, abs_override=path)
+
+    def _point_cache(owner, pc):
+        if not pc or not (pc.use_disk_cache or pc.use_external):
+            return
+        lib = owner.library
+        source = bpy.path.abspath(lib.filepath) if lib else bpy.data.filepath
+        if not source:
+            return
+        stem = os.path.splitext(os.path.basename(source))[0]
+        folder = (bpy.path.abspath(pc.filepath, library=lib) if pc.use_external and pc.filepath
+                  else os.path.join(os.path.dirname(source), "blendcache_" + stem))
+        prefix = pc.name or owner.name.encode("utf8").hex().upper()
+        pattern = re.compile(re.escape(prefix) + r"_(-?\d+)_(\d+)\.bphys$", re.I)
+        found = set()
+        for filename in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+            match = pattern.fullmatch(filename)
+            if not match or (pc.index >= 0 and int(match[2]) != pc.index):
+                continue
+            path = os.path.join(folder, filename)
+            found.add(int(match[1]))
+            _add("simulation", filename, path, owner.name + " point cache", abs_override=path)
+        if pc.is_baked or found:
+            # Surface missing interior frames without enumerating arbitrary scene ranges.
+            start = pc.frame_start if pc.is_baked else min(found)
+            stop = pc.frame_end if pc.is_baked else max(found)
+            for frame in range(start, stop + 1, max(1, pc.frame_step)):
+                if frame not in found:
+                    filename = f"{prefix}_{frame:06d}_{max(pc.index, 0):02d}.bphys"
+                    path = os.path.join(folder, filename)
+                    _add("simulation", filename, path, owner.name + " incomplete bake", abs_override=path)
+                    break
+
+    for obj in bpy.data.objects:
+        for mod in obj.modifiers:
+            _point_cache(obj, getattr(mod, "point_cache", None))
+            if mod.type == 'FLUID' and mod.domain_settings:
+                raw = mod.domain_settings.cache_directory
+                if raw:
+                    _cache_dir(bpy.path.abspath(raw, library=obj.library), obj.name + " fluid",
+                               (".vdb", ".uni", ".bobj.gz", ".bvel.gz", ".obj", ".raw", ".uni.gz"))
+            if mod.type == 'NODES':
+                for bake in [mod, *getattr(mod, 'bakes', [])]:
+                    raw = getattr(bake, 'bake_directory', '') or getattr(bake, 'directory', '')
+                    if raw and raw != "//":
+                        folder = bpy.path.abspath(raw, library=obj.library)
+                        if os.path.isdir(folder):
+                            for base, dirs, files in os.walk(folder):
+                                if os.path.basename(base) in ("meta", "blobs"):
+                                    _cache_dir(base, obj.name + " geometry nodes", (".json", ".bdata", ".bin"))
+                                    dirs.clear()
+        for ps in getattr(obj, "particle_systems", []):
+            _point_cache(obj, ps.point_cache)
+    for scn in bpy.data.scenes:
+        if scn.rigidbody_world:
+            _point_cache(scn, scn.rigidbody_world.point_cache)
+
+
+    library = None
+    for extra in getattr(bpy.context.scene, "rf_extra_files", []):
+        if extra.file_path:
+            _add("extra", os.path.basename(extra.file_path), extra.file_path, "Extra file")
 
     # ── The .blend itself ────────────────────────────────────────────────────
     blend_path = bpy.context.blend_data.filepath
@@ -844,6 +930,21 @@ def _scan_deps():
                 "sha256":        None,
             })
 
+    # Recreate the same directory layout before Blender opens the scene.
+    # The original scene stem is part of the disk cache lookup.
+    if blend_path:
+        root = os.path.dirname(abs_blend)
+        for dep in deps:
+            try:
+                root = os.path.commonpath([root, dep["abs_path"]])
+            except ValueError:
+                continue
+        for dep in deps:
+            try:
+                rel = os.path.relpath(dep["abs_path"], root)
+            except ValueError:
+                rel = os.path.join("_other_drives", dep["abs_path"].replace(":", "").lstrip("/\\"))
+            dep["rel_path"] = rel.replace("\\", "/")
     return deps
 
 
@@ -997,8 +1098,6 @@ def _run_submission(scene_props, token, blend_path, payload):
     All UI state written only to _sub dict; redraws triggered via
     bpy.app.timers.register(_redraw, ...) which runs on Blender's main thread.
     """
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-
     def _bump_progress(val):
         with _sub_lock:
             _sub["job_progress"] = max(_sub["job_progress"], val)
@@ -1106,6 +1205,8 @@ def _run_submission(scene_props, token, blend_path, payload):
         frame_range = scene_props.get("frames", "1-1")
         parts       = frame_range.replace(" ", "").split("-")
         manifest = {
+            "layout": "blender-tree-v1",
+            "scene_path": next(d["rel_path"] for d in deps if d["type"] == "blend"),
             "scene":           os.path.basename(blend_path),
             "blender_version": f"{v[0]}.{v[1]}.{v[2]}",
             "renderer":        scene_props.get("render_software", "Cycles"),
@@ -1428,6 +1529,8 @@ def _run_gcp_submission(scene_props, token, blend_path, payload):
         v  = bpy.app.version
         fr = scene_props.get("frames", "1-1").replace(" ", "").split("-")
         manifest = {
+            "layout": "blender-tree-v1",
+            "scene_path": next(d["rel_path"] for d in deps if d["type"] == "blend"),
             "scene":           filename,
             "blender_version": f"{v[0]}.{v[1]}.{v[2]}",
             "renderer":        scene_props.get("render_software", "Cycles"),
@@ -1533,11 +1636,13 @@ def _fmt_size(size_bytes):
 
 # Dependency type → short row tag + group display name (ASCII for reliable tkinter render)
 _TYPE_TAG = {
+    "simulation": "SIM", "extra": "FILE",
     "blend": "SCENE", "image": "IMG", "udim": "UDIM", "library": "LIB",
     "cache": "CACHE", "alembic": "CACHE", "mesh_cache": "CACHE", "vdb": "VDB",
     "font": "FONT", "sound": "SND", "movie": "MOV", "script": "TXT",
 }
 _TYPE_GROUP = {
+    "simulation": "Simulation caches", "extra": "Extra files",
     "blend": "Scene File", "image": "Textures", "udim": "UDIM Tiles",
     "library": "Linked Libraries", "cache": "Caches", "alembic": "Caches",
     "mesh_cache": "Mesh Caches", "vdb": "Volumes", "font": "Fonts",
@@ -1593,8 +1698,8 @@ def _draw_validation(layout):
         col.label(text="The .blend will be uploaded to cloud storage,")
         col.label(text="then render VMs will be dispatched automatically.")
 
-    else:
-        # ── Renderfarm path — asset scan ──────────────────────────────────────
+    if _sub.get("deps"):
+        # ── Shared asset scan ──────────────────────────────────────
         deps    = _sub["deps"]
         missing = [d for d in deps if not d["exists"]]
         present = [d for d in deps if d["exists"]]
@@ -1663,7 +1768,7 @@ def _draw_validation(layout):
                             text="Continue Submission", icon="PLAY")
         else:
             action.operator("rf.start_submission",
-                            text="Continue Anyway", icon="PLAY")
+                            text="Recheck Dependencies", icon="PLAY")
 
     layout.separator(factor=0.3)
     hint = layout.row()
@@ -2334,7 +2439,7 @@ class SubmissionWindow:
             if missing:
                 mf = _tk.Frame(f, bg="#3a2020")
                 mf.pack(fill="x", padx=16, pady=(0, 8))
-                _tk.Label(mf, text=f"⚠ {len(missing)} missing file(s) — will NOT be uploaded; "
+                _tk.Label(mf, text=f"⚠ {len(missing)} missing file(s) — must be resolved; "
                                    f"render may fail if required",
                           fg="#ff9b9b", bg="#3a2020", font=("Segoe UI", 8, "bold"),
                           anchor="w", justify="left", wraplength=580).pack(fill="x", padx=8, pady=(6, 2))
@@ -2685,21 +2790,14 @@ class RF_OT_Submit(Operator):
             self.report({"ERROR"}, "No active project selected. Create one in Admin → Projects first.")
             return {"CANCELLED"}
 
-        provider = scene.get("rf_provider", "renderfarm")
+        provider = scene.rf_provider
 
-        if provider == "gcp":
-            # GCP path: no dep scan needed — only the .blend itself is uploaded
-            with _sub_lock:
-                _sub["gcp_mode"] = True
-                _sub["state"]    = "PREFLIGHT"
-        else:
-            # ── Scan deps (fast — no I/O except stat) ───────────────────────────
-            deps    = _scan_deps()
-            missing = [d for d in deps if not d["exists"]]
-            with _sub_lock:
-                _sub["deps"]    = deps
-                _sub["missing"] = missing
-                _sub["state"]   = "PREFLIGHT"
+        deps = _scan_deps()
+        with _sub_lock:
+            _sub["gcp_mode"] = provider == "gcp"
+            _sub["deps"] = deps
+            _sub["missing"] = [d for d in deps if not d["exists"]]
+            _sub["state"] = "PREFLIGHT"
 
         # Snapshot frame info so the Response tab can display it after submission
         _sub["frame_spec"]       = getattr(scene, "rf_frame_spec",        "") or getattr(scene, "rf_frame_range", "")
@@ -2786,6 +2884,19 @@ class RF_OT_StartSubmission(Operator):
 
         if not token or not blend_path:
             self.report({"ERROR"}, "Missing token or blend path.")
+            return {"CANCELLED"}
+
+        # Re-scan after Save As, on Blender's main thread, for either provider.
+        current = _scan_deps()
+        missing = [d for d in current if not d["exists"]]
+        with _sub_lock:
+            _sub["deps"] = current
+            _sub["missing"] = missing
+        if missing:
+            message = "Missing dependency: " + missing[0]["rel_path"]
+            _sub["state"] = "ERROR"
+            _sub["error"] = message
+            self.report({"ERROR"}, message)
             return {"CANCELLED"}
 
         # Capture scene-level properties NOW before the thread starts
@@ -2946,6 +3057,47 @@ class RF_PT_Root(_Base):
     bl_label  = "Renderfarm Render Submitter"
     bl_idname = "RF_PT_root"
 
+class RF_OT_Dependencies(Operator):
+    """Review detected paths and missing files locally without uploading"""
+    bl_idname = "rf.dependencies"
+    bl_label = "Blender Dependency Manager"
+
+    search: StringProperty(name="Filter", options={'SKIP_SAVE'})
+    missing_only: bpy.props.BoolProperty(name="Missing only", options={'SKIP_SAVE'})
+    page: bpy.props.IntProperty(name="Page", default=1, min=1, options={'SKIP_SAVE'})
+
+    def invoke(self, context, event):
+        self.files = sorted(_scan_deps(), key=lambda d: (d["exists"], d["type"], d["rel_path"]))
+        return context.window_manager.invoke_props_dialog(self, width=680)
+
+    def draw(self, context):
+        layout = self.layout
+        missing = sum(not d["exists"] for d in self.files)
+        size = _fmt_size(sum(d["size"] for d in self.files))
+        layout.label(text=f"{len(self.files)} files   •   {size}   •   {missing} missing",
+                     icon="ERROR" if missing else "CHECKMARK")
+        row = layout.row(align=True)
+        row.prop(self, "search", icon="VIEWZOOM")
+        row.prop(self, "missing_only")
+        matches = [d for d in self.files if (not self.missing_only or not d["exists"])
+                   and self.search.casefold() in " ".join((d["type"], d["rel_path"], d["referenced_by"])).casefold()]
+        pages = max(1, (len(matches) + 7) // 8)
+        start = (min(self.page, pages) - 1) * 8
+        for dep in matches[start:start + 8]:
+            box = layout.box()
+            box.alert = not dep["exists"]
+            box.label(text=dep["rel_path"], icon="FILE" if dep["exists"] else "ERROR")
+            detail = _fmt_size(dep["size"]) if dep["exists"] else "Missing"
+            box.label(text=f'{_type_group(dep["type"])}   •   {dep["referenced_by"]}   •   {detail}')
+        row = layout.row()
+        row.label(text=f"{len(matches)} matches   •   Page {min(self.page, pages)} of {pages}")
+        row.prop(self, "page")
+        layout.label(text="Close and reopen to rescan. Submission checks these paths again.")
+
+    def execute(self, context):
+        return {"FINISHED"}
+
+
 class RF_PT_Job(_Base):
     bl_label     = "Renderfarm Job"
     bl_idname    = "RF_PT_job"
@@ -2966,6 +3118,7 @@ class RF_PT_Job(_Base):
 
         layout.operator("rf.connect",        text="Connect",        icon="LINKED")
         layout.operator("rf.preview_script", text="Preview Script", icon="TEXT")
+        layout.operator("rf.dependencies", text="Dependency Manager", icon="FILE_FOLDER")
 
         # ── Provider selector ─────────────────────────────────────────────
         layout.separator()
@@ -3164,7 +3317,7 @@ CLASSES = [
     RFExtraFileAsset, RFExtraDirAsset, RFEnvVar, RFEnvVarList, RFAddonProp,
     RFPreferences,
     RF_OT_Connect, RF_OT_Disconnect, RF_OT_PreviewScript, RF_OT_PreviewSound,
-    RF_OT_Submit, RF_OT_StartSubmission, RF_OT_CancelSubmission,
+    RF_OT_Dependencies, RF_OT_Submit, RF_OT_StartSubmission, RF_OT_CancelSubmission,
     RF_OT_SubmitClose, RF_OT_SaveAndContinue, RF_OT_ContinueSubmit,
     RF_OT_OpenDashboard,
     RF_OT_AddEnvVar, RF_OT_RemoveEnvVar,
@@ -3196,7 +3349,8 @@ def register():
     S.rf_machine_type          = bpy.props.EnumProperty(name="Machine Type", items=_FALLBACK_MACHINE_TYPES["GPU"])
     S.rf_preemptible           = bpy.props.BoolProperty(name="Preemptible", default=True)
     S.rf_preemptible_retries   = bpy.props.IntProperty(name="Preempted Retries", default=1, min=1, max=100)
-    S.rf_blender_version       = bpy.props.EnumProperty(name="Blender Version", items=BLENDER_VERSIONS)
+    S.rf_blender_version       = bpy.props.EnumProperty(name="Blender Version", items=BLENDER_VERSIONS,
+        default="blender-5-2" if bpy.app.version[:2] == (5, 2) else "blender-4-2-lts")
     S.rf_render_software       = bpy.props.EnumProperty(name="Render Software", items=[("Cycles","Cycles",""),("Eevee","Eevee","")])
     S.rf_resolution_x          = bpy.props.IntProperty(name="Resolution X", min=1, max=16384)
     S.rf_resolution_y          = bpy.props.IntProperty(name="Resolution Y", min=1, max=16384)

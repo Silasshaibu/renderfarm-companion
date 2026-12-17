@@ -60,6 +60,7 @@ POLL_INTERVAL = 15   # seconds between polls when idle
 
 # Common Windows Blender installation paths (newest first)
 BLENDER_SEARCH_PATHS = [
+    r"C:\Program Files\Blender Foundation\Blender 5.2\blender.exe",
     r"C:\Program Files\Blender Foundation\Blender 5.1\blender.exe",
     r"C:\Program Files\Blender Foundation\Blender 4.2\blender.exe",
     r"C:\Program Files\Blender Foundation\Blender 4.1\blender.exe",
@@ -511,6 +512,33 @@ def _strip_drive(path):
 
 
 # ── Scene preparation: v7 (per-asset manifest) ───────────────────────────────
+def _stage_blender_tree(assets, work_dir):
+    import hashlib
+    root = Path(work_dir).resolve()
+    seen = set()
+    for asset in assets:
+        rel = asset["path"]
+        if not rel or any(p in ("", ".", "..") for p in rel.split("/")) or ":" in rel or chr(92) in rel:
+            raise ValueError("Unsafe dependency path")
+        dest = (root / rel).resolve()
+        dest.relative_to(root)
+        if dest in seen:
+            raise ValueError("Duplicate dependency: " + rel)
+        seen.add(dest)
+        url = asset.get("blob_url") or asset.get("url")
+        if not url:
+            raise ValueError("Missing download URL: " + rel)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        download_file(url, str(dest))
+        digest = hashlib.sha256()
+        with dest.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+        if digest.hexdigest() != asset["sha256"]:
+            raise ValueError("Dependency checksum mismatch: " + rel)
+        asset["_local_path"] = str(dest)
+
+
 def prepare_scene_v7(job, work_dir):
     """
     v7 mode: job.manifest.assets[] lists each file with its blob_url (or "url").
@@ -540,6 +568,10 @@ def prepare_scene_v7(job, work_dir):
     scene_asset = next((a for a in assets if a.get("type") in ("blend", "scene")), None)
     if not scene_asset:
         raise RuntimeError("No scene asset found in job manifest")
+
+    if manifest.get("layout") == "blender-tree-v1":
+        _stage_blender_tree(assets, work_dir)
+        return scene_asset["_local_path"]
 
     total = len(assets)
     print(f"  [1/3] Preparing {total} asset(s)…  (v7 mode)")
