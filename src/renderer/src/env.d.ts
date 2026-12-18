@@ -6,6 +6,9 @@ interface Window {
       version: () => Promise<string>
     }
     auth: {
+      session: () => Promise<{token: string; email: string} | null>
+      disconnect: (token: string) => Promise<void>
+      pair: (code: string) => Promise<{access_token: string; user: {id:string; email:string; isAdmin:boolean}}>
       login: (email: string, password: string) => Promise<{ access_token: string; user: { id: string; email: string; isAdmin: boolean } }>
       browserLogin: () => Promise<{ token: string; email: string }>
     }

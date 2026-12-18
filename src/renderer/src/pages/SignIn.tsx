@@ -3,9 +3,9 @@ import type { AuthState } from '../App'
 
 const WEB = 'https://renderfarm.swade-art.com'
 
-function decodeUser(token: string): { id: string; email: string; isAdmin: boolean } {
+export function decodeUser(token: string): { id: string; email: string; isAdmin: boolean } {
   try {
-    const p = JSON.parse(atob(token.split('.')[1]))
+    const p = JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')))
     return { id: String(p.sub ?? ''), email: String(p.email ?? ''), isAdmin: Boolean(p.isAdmin) }
   } catch {
     return { id: '', email: '', isAdmin: false }
@@ -13,6 +13,7 @@ function decodeUser(token: string): { id: string; email: string; isAdmin: boolea
 }
 
 export default function SignInPage({ onLogin }: { onLogin: (a: AuthState) => void }) {
+  const [code, setCode] = useState('')
   const [email,    setEmail]    = useState('')
   const [password, setPassword] = useState('')
   const [showPw,   setShowPw]   = useState(false)
@@ -81,6 +82,21 @@ export default function SignInPage({ onLogin }: { onLogin: (a: AuthState) => voi
 
         {error && <div className="signin-error">✗ {error}</div>}
 
+        <button className="signin-google" type="button" onClick={() => open('/')}>Open dashboard → Connect Blender</button>
+        <form className="signin-form" onSubmit={async e => {
+          e.preventDefault()
+          setLoading(true)
+          try {
+            const data = await window.rfApi.auth.pair(code)
+            onLogin({ token: data.access_token, user: data.user })
+          } catch { setError('Pairing failed. Request a new dashboard code.') }
+          finally { setCode(''); setLoading(false) }
+        }}>
+          <div className="signin-field">
+            <input aria-label="Dashboard code" type="password" autoComplete="off" placeholder="One-time dashboard code" value={code} onChange={e => setCode(e.target.value)} />
+          </div>
+          <button type="submit" className="signin-google" disabled={!code || loading}>Pair Blender and Companion</button>
+        </form>
         <form onSubmit={handleSubmit} className="signin-form">
           <div className="signin-field">
             <label htmlFor="email">Email</label>

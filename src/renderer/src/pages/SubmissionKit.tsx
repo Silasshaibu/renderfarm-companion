@@ -474,7 +474,7 @@ import json, os, sys
 import requests
 
 TOKEN    = os.environ.get('RF_TOKEN', '')
-API_BASE = 'https://renderfarm-web.vercel.app/api'
+API_BASE = 'https://renderfarm.swade-art.com/api'
 
 if not TOKEN:
     sys.exit('Error: RF_TOKEN environment variable is not set.')

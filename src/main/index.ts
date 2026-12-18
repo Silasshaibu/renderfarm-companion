@@ -1,6 +1,32 @@
 import { app, shell, BrowserWindow, ipcMain } from 'electron'
 import { join } from 'path'
 import http from 'http'
+import { homedir } from 'node:os'
+import { mkdirSync, writeFileSync, renameSync, readFileSync, rmSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+
+const directory = join(homedir(), '.renderfarm')
+const sessionFile = join(directory, 'session.json')
+
+function saveDesktop(token: string, email: string) {
+  mkdirSync(directory, { recursive: true, mode: 0o700 })
+  const tmp = join(directory, randomUUID())
+  try {
+    writeFileSync(tmp, JSON.stringify({ token, email }), { mode: 0o600, flag: 'wx' })
+    renameSync(tmp, sessionFile)
+  } finally {
+    rmSync(tmp, { force: true })
+  }
+}
+
+function desktopSession() {
+  try { return JSON.parse(readFileSync(sessionFile, 'utf8')) }
+  catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw e
+  }
+}
+
 import { autoUpdater } from 'electron-updater'
 
 const isDev = process.env.NODE_ENV === 'development'
@@ -31,7 +57,7 @@ autoUpdater.on('update-downloaded', () => {
 autoUpdater.on('error', (err) => {
   getMainWindow()?.webContents.send('updater:error', err.message)
 })
-const API_BASE = 'https://renderfarm-web.vercel.app/api'
+const API_BASE = 'https://renderfarm.swade-art.com/api'
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 async function apiRequest(path: string, options: RequestInit = {}) {
@@ -86,11 +112,25 @@ app.whenReady().then(() => {
   // Register IPC handlers after app is ready
   ipcMain.handle('app:version', () => app.getVersion())
 
+  ipcMain.handle('auth:session', () => desktopSession())
+  ipcMain.handle('auth:disconnect', (_event, token: string) => {
+    if (desktopSession()?.token === token) rmSync(sessionFile, { force: true })
+  })
+  ipcMain.handle('auth:pair', async (_event, code: string) => {
+    const data = await apiRequest('/auth/pair', {
+      method: 'POST', body: JSON.stringify({ action: 'redeem', code })
+    })
+    saveDesktop(data.access_token, data.user.email)
+    return data
+  })
+
   ipcMain.handle('auth:login', async (_e, { email, password }: { email: string; password: string }) => {
-    return apiRequest('/auth/login', {
+    const data = await apiRequest('/auth/login', {
       method: 'POST',
       body: JSON.stringify({ email, password, clientType: 'electron' }),
     })
+    if (!data.requires2faSetup) saveDesktop(data.access_token, data.user.email)
+    return data
   })
 
   // Browser-based sign-in (Google or password) via a localhost callback.
@@ -113,7 +153,10 @@ app.whenReady().then(() => {
           if (!settled) {
             settled = true
             try { server.close() } catch { /* noop */ }
-            if (token) resolve({ token, email })
+            if (token) {
+              apiRequest('/projects', { headers: { Authorization: 'Bearer ' + token } })
+                .then(() => { saveDesktop(token, email); resolve({ token, email }) }).catch(reject)
+            }
             else reject(new Error('No token returned'))
           }
         } catch {

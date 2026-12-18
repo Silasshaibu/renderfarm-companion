@@ -55,7 +55,7 @@ from pathlib import Path
 WORKER_HOSTNAME = socket.gethostname()
 
 # ── Config ────────────────────────────────────────────────────────────────────
-API_BASE      = os.environ.get("RF_API_BASE", "https://renderfarm-web.vercel.app/api")
+API_BASE      = os.environ.get("RF_API_BASE", "https://renderfarm.swade-art.com/api")
 POLL_INTERVAL = 15   # seconds between polls when idle
 
 # Common Windows Blender installation paths (newest first)
@@ -76,6 +76,7 @@ BLENDER_SEARCH_PATHS = [
 def _find_token_file():
     """Search for the .rf_token file written by the Blender addon."""
     candidates = [
+        os.path.expanduser("~/.renderfarm/session.json"),
         # Relative to this script
         os.path.join(os.path.dirname(__file__), "..", "blender-addon", ".rf_token"),
         # Blender addon scripts folders (Windows)

@@ -5,6 +5,9 @@ const api = {
     version: () => ipcRenderer.invoke('app:version') as Promise<string>,
   },
   auth: {
+    session: () => ipcRenderer.invoke('auth:session'),
+    disconnect: (token: string) => ipcRenderer.invoke('auth:disconnect', token),
+    pair: (code: string) => ipcRenderer.invoke('auth:pair', code),
     login: (email: string, password: string) =>
       ipcRenderer.invoke('auth:login', { email, password }),
     browserLogin: () =>

@@ -1,6 +1,6 @@
 import { useState, useCallback, useRef, useEffect } from 'react'
 import Sidebar from './components/Sidebar'
-import SignInPage from './pages/SignIn'
+import SignInPage, { decodeUser } from './pages/SignIn'
 import PluginsPage from './pages/Plugins'
 import DownloaderPage from './pages/Downloader'
 import SubmissionKitPage from './pages/SubmissionKit'
@@ -60,7 +60,25 @@ export default function App() {
     pushStatus('Signed in as ' + a.user.email)
   }
 
-  const handleLogout = () => {
+  useEffect(() => {
+    let active = true
+    const sync = async () => {
+      const session = await window.rfApi.auth.session().catch(() => undefined)
+      if (!active || session === undefined) return
+      if (session?.token && session.token !== auth?.token) {
+        handleLogin({ token: session.token, user: { ...decodeUser(session.token), email: session.email } })
+      } else if (!session && auth) {
+        setAuth(null)
+        setActivePage('signin')
+      }
+    }
+    void sync()
+    const timer = setInterval(sync, 3000)
+    return () => { active = false; clearInterval(timer) }
+  }, [auth?.token])
+
+  const handleLogout = async () => {
+    if (auth) await window.rfApi.auth.disconnect(auth.token)
     setAuth(null)
     setActivePage('signin')
     pushStatus('Signed out')

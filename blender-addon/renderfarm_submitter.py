@@ -1,7 +1,7 @@
 bl_info = {
     "name":        "Renderfarm Render Submitter",
     "author":      "Renderfarm",
-    "version":     (2, 2, 0),
+    "version":     (2, 3, 0),
     "blender":     (3, 0, 0),
     "location":    "Properties > Render > Renderfarm Render Submitter",
     "description": "Submit render jobs to Renderfarm directly from Blender",
@@ -30,17 +30,21 @@ from bpy.utils import register_class, unregister_class
 # ──────────────────────────────────────────────────────────────────────────────
 # Config
 # ──────────────────────────────────────────────────────────────────────────────
-API_BASE      = "https://renderfarm-web.vercel.app/api"
-WEB_BASE      = "https://renderfarm-web.vercel.app"
-CALLBACK_PORT = 8989
-_TOKEN_FILE   = os.path.join(os.path.dirname(__file__), ".rf_token")
+API_BASE      = "https://renderfarm.swade-art.com/api"
+WEB_BASE      = "https://renderfarm.swade-art.com"
+_TOKEN_FILE = os.path.expanduser("~/.renderfarm/session.json")
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Token persistence
-# ──────────────────────────────────────────────────────────────────────────────
 def _save_token(token, email):
-    with open(_TOKEN_FILE, "w") as f:
+    import tempfile
+    folder = os.path.dirname(_TOKEN_FILE)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=folder, delete=False) as f:
         json.dump({"token": token, "email": email}, f)
+    try:
+        os.replace(f.name, _TOKEN_FILE)
+    finally:
+        if os.path.exists(f.name):
+            os.unlink(f.name)
 
 def _load_token():
     if not os.path.exists(_TOKEN_FILE):
@@ -90,82 +94,20 @@ def _patch(path, payload, token):
         return json.loads(r.read())
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Browser-auth local callback server
-# ──────────────────────────────────────────────────────────────────────────────
-_auth_server        = None
-_auth_server_thread = None
-
-class _CallbackHandler(http.server.BaseHTTPRequestHandler):
-    """Receives the token redirect from the Renderfarm web page."""
-
-    def do_GET(self):
-        parsed = urllib.parse.urlparse(self.path)
-        params = urllib.parse.parse_qs(parsed.query)
-
-        token = params.get("token", [None])[0]
-        email = params.get("email", [None])[0]
-
-        if parsed.path == "/callback" and token and email:
-            html = b"""<!DOCTYPE html><html><head>
-            <meta charset="utf-8">
-            <title>Renderfarm - Connected</title>
-            <style>
-              body{margin:0;min-height:100vh;display:flex;align-items:center;
-                   justify-content:center;background:#0d0d1a;
-                   font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#fff}
-              .card{background:#1a1a2e;border:1px solid #2a2a4a;border-radius:16px;
-                    padding:48px;text-align:center;max-width:380px}
-              .icon{font-size:56px;color:#22d3ee;display:block;margin-bottom:16px}
-              h1{margin:0 0 8px;font-size:22px}
-              p{color:#8888aa;margin:0;font-size:14px}
-            </style></head><body>
-            <div class="card">
-              <span class="icon">&#9889;</span>
-              <h1>Blender Connected!</h1>
-              <p>You can close this tab and return to Blender.</p>
-            </div></body></html>"""
-
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(html)
-
-            def _apply():
-                _on_auth_success(token, email)
-                _stop_auth_server()
-
-            bpy.app.timers.register(_apply, first_interval=0.1)
-
-        else:
-            self.send_response(400)
-            self.end_headers()
-
-    def log_message(self, fmt, *args):
-        pass  # suppress terminal spam
-
-
-def _start_auth_server():
-    global _auth_server, _auth_server_thread
-    if _auth_server:
-        return
-    try:
-        _auth_server = http.server.HTTPServer(("127.0.0.1", CALLBACK_PORT), _CallbackHandler)
-        _auth_server_thread = threading.Thread(target=_auth_server.serve_forever, daemon=True)
-        _auth_server_thread.start()
-    except OSError:
-        pass
-
-
-def _stop_auth_server():
-    global _auth_server, _auth_server_thread
-    if _auth_server:
-        threading.Thread(target=_auth_server.shutdown, daemon=True).start()
-        _auth_server        = None
-        _auth_server_thread = None
-
+# Companion and Blender share a separate desktop session.
+def _sync_session():
+    prefs = bpy.context.preferences.addons[__name__].preferences
+    token, email = _load_token()
+    if token and token != prefs.access_token:
+        _on_auth_success(token, email)
+    elif not token and prefs.access_token and not os.path.exists(_TOKEN_FILE):
+        prefs.access_token = prefs.user_email = ""
+        bpy.context.scene.rf_status_msg = ""
+        _refresh_ui()
+    return 3.0
 
 def _on_auth_success(token, email):
-    """Called on the main thread after the browser callback delivers the token."""
+    """Called on the main thread when a new desktop session is available."""
     try:
         prefs = bpy.context.preferences.addons[__name__].preferences
         prefs.access_token = token
@@ -173,7 +115,6 @@ def _on_auth_success(token, email):
     except Exception:
         pass
 
-    _save_token(token, email)
 
     try:
         global _machine_type_cache
@@ -573,7 +514,7 @@ def _build_payload(context):
 class RFPreferences(bpy.types.AddonPreferences):
     bl_idname = __name__
 
-    access_token: StringProperty(default="")
+    access_token: StringProperty(default="", options={"SKIP_SAVE"})
     user_email:   StringProperty(default="")
 
     def draw(self, context):
@@ -1987,16 +1928,32 @@ def _draw_error(layout):
 class RF_OT_Connect(Operator):
     bl_idname      = "rf.connect"
     bl_label       = "Connect"
-    bl_description = "Open your browser to sign in to Renderfarm."
+    bl_description = "Pair Blender and Companion with the signed-in dashboard"
+    code: StringProperty(name="Code", subtype="PASSWORD", options={"SKIP_SAVE"})
+
+    def invoke(self, context, event):
+        self.code = ""
+        webbrowser.open(WEB_BASE + "/")
+        return context.window_manager.invoke_props_dialog(self, width=410)
+
+    def draw(self, context):
+        self.layout.label(text="Click Connect Blender on your dashboard.")
+        self.layout.label(text="Paste the one-time code to pair both desktop apps.")
+        self.layout.prop(self, "code")
 
     def execute(self, context):
-        scene = context.scene
-        scene.rf_status_msg  = "Waiting for browser sign-in…"
-        scene.rf_status_type = "INFO"
-        _start_auth_server()
-        url = f"{WEB_BASE}/login?port={CALLBACK_PORT}"
-        webbrowser.open(url)
-        self.report({"INFO"}, "Browser opened — sign in to connect Blender.")
+        try:
+            data = _post("/auth/pair", {"action": "redeem", "code": self.code}, None)
+            _save_token(data["access_token"], data["user"]["email"])
+            _on_auth_success(data["access_token"], data["user"]["email"])
+        except urllib.error.HTTPError as error:
+            self.report({"ERROR"}, "Pairing failed (%s). Request a fresh dashboard code." % error.code)
+            return {"CANCELLED"}
+        except Exception:
+            self.report({"ERROR"}, "Could not connect. Check the dashboard and session folder.")
+            return {"CANCELLED"}
+        finally:
+            self.code = ""
         return {"FINISHED"}
 
 
@@ -2010,7 +1967,6 @@ class RF_OT_Disconnect(Operator):
         prefs.access_token = ""
         prefs.user_email   = ""
         _clear_token()
-        _stop_auth_server()
         context.scene.rf_status_msg  = ""
         context.scene.rf_status_type = "INFO"
         return {"FINISHED"}
@@ -3419,21 +3375,13 @@ def register():
     except Exception as _e:
         print(f"[Renderfarm] Could not generate sounds: {_e}")
 
-    # Auto-restore saved session
-    token, email = _load_token()
-    if token and email:
-        def _restore():
-            try:
-                prefs = bpy.context.preferences.addons[__name__].preferences
-                prefs.access_token = token
-                prefs.user_email   = email
-            except Exception:
-                pass
-        bpy.app.timers.register(_restore, first_interval=0.5)
+    if not bpy.app.background:
+        bpy.app.timers.register(_sync_session, first_interval=0.5, persistent=True)
 
 
 def unregister():
-    _stop_auth_server()
+    if bpy.app.timers.is_registered(_sync_session):
+        bpy.app.timers.unregister(_sync_session)
     props = [
         "rf_job_title","rf_project","rf_instance_type","rf_machine_type",
         "rf_preemptible","rf_preemptible_retries","rf_blender_version","rf_render_software",
