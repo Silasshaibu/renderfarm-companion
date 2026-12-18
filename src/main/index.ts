@@ -4,6 +4,7 @@ import http from 'http'
 import { homedir } from 'node:os'
 import { mkdirSync, writeFileSync, renameSync, readFileSync, rmSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
+import { spawn } from 'node:child_process'
 
 const directory = join(homedir(), '.renderfarm')
 const sessionFile = join(directory, 'session.json')
@@ -105,8 +106,34 @@ function createWindow(): void {
   }
 }
 
+// Start the worker only for a paired desktop. Its stdin closes with Companion.
+function superviseWorker() {
+  const script = join(app.isPackaged ? process.resourcesPath : app.getAppPath(), 'worker', 'automatic.py')
+  let child: ReturnType<typeof spawn> | undefined
+  let retryAfter = 0
+  function ensureWorker() {
+    if (child || Date.now() < retryAfter || process.env.RF_DISABLE_WORKER === '1') return
+    try {
+      if (!desktopSession()?.token) return
+      const proc = spawn(process.env.RF_PYTHON || (process.platform === 'win32' ? 'python' : 'python3'),
+        ['-u', script, '--supervised'], {
+          windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'],
+          env: { ...process.env, PYTHONUTF8: '1', RF_API_BASE: API_BASE },
+        })
+      child = proc
+      proc.on('error', error => console.warn('Worker startup failed:', error.message))
+      proc.once('close', () => { child = undefined; retryAfter = Date.now() + 30000 })
+    } catch { retryAfter = Date.now() + 30000 }
+  }
+  const timer = setInterval(ensureWorker, 5000)
+  app.once('before-quit', () => { clearInterval(timer); child?.stdin?.end() })
+  ensureWorker()
+}
+
 // ── App ready ─────────────────────────────────────────────────────────────────
 app.whenReady().then(() => {
+  if (!app.requestSingleInstanceLock()) { app.quit(); return }
+  superviseWorker()
   app.setAppUserModelId('com.renderfarm.companion')
 
   // Register IPC handlers after app is ready

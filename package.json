@@ -28,6 +28,9 @@
   "build": {
     "appId": "com.renderfarm.companion",
     "productName": "Renderfarm",
+    "extraResources": [
+      { "from": "worker", "to": "worker", "filter": ["automatic.py", "renderfarm_worker.py", "render_drivers/**/*.py"] }
+    ],
     "directories": {
       "output": "release"
     },

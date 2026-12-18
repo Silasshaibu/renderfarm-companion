@@ -1106,14 +1106,14 @@ def render_job(job, engines, token):
                 if frame_start == frame_end:
                     return [
                         blender_path,
-                        "--background", blend_file,
+                        "--background", "--disable-autoexec", blend_file,
                         "--render-output", output_pattern,
                         "--render-format", "PNG",
                         "--render-frame", str(frame_start),
                     ]
                 return [
                     blender_path,
-                    "--background", blend_file,
+                    "--background", "--disable-autoexec", blend_file,
                     "--render-output", output_pattern,
                     "--render-format", "PNG",
                     "--frame-start", str(frame_start),
@@ -1130,6 +1130,8 @@ def render_job(job, engines, token):
             try:
                 proc = subprocess.run(
                     cmd,
+                    # Companion keeps its stdin pipe open to signal worker shutdown.
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
@@ -1162,6 +1164,7 @@ def render_job(job, engines, token):
                 try:
                     proc = subprocess.run(
                         cmd,
+                        stdin=subprocess.DEVNULL,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT,
                         text=True,
